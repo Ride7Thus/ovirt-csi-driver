@@ -7,7 +7,7 @@ import (
 )
 
 var (
-	// set by ldflags
+	// VendorVersion - set by ldflags
 	VendorVersion = "0.1.1"
 	VendorName    = "csi.ovirt.org"
 )
@@ -23,13 +23,26 @@ type OvirtCSIDriver struct {
 
 // NewOvirtCSIDriver creates a driver instance
 func NewOvirtCSIDriver(ovirtClient ovirtclient.Client, nodeId ovirtclient.VMID) *OvirtCSIDriver {
-	d := OvirtCSIDriver{
-		IdentityService:   &IdentityService{ovirtClient},
-		ControllerService: &ControllerService{ovirtClient: ovirtClient},
-		NodeService:       &NodeService{nodeId: nodeId, ovirtClient: ovirtClient},
-		ovirtClient:       ovirtClient,
+	d := &OvirtCSIDriver{
+		IdentityService: &IdentityService{
+			ovirtClient:        ovirtClient,
+			TokenRenewalPolicy: ovirtclient.ReconnectPolicy{LifetimePercentage: 90},
+		},
+		ovirtClient: ovirtClient,
 	}
-	return &d
+	if ovirtClient == nil {
+		return d
+	}
+
+	if string(nodeId) == "" {
+		klog.Info("Creating driver for controller")
+		d.ControllerService = &ControllerService{ovirtClient: ovirtClient}
+	} else {
+		klog.Info("Creating driver for node")
+		d.NodeService = &NodeService{nodeId: nodeId, ovirtClient: ovirtClient}
+	}
+
+	return d
 }
 
 // Run will initiate the grpc services Identity, Controller, and Node.
