@@ -4,10 +4,12 @@ FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.25-bookworm AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
+# The version the driver reports, the one in the sources by default
+ARG VERSION=
 
 WORKDIR /src/ovirt-csi-driver
 COPY . .
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH make build
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH make build VERSION=$VERSION
 
 FROM ghcr.io/oracle/oraclelinux:9-slim
 

@@ -7,6 +7,13 @@ BINDATA=go-bindata
 
 REV=$(shell git describe --long --tags --match='v*' --always --dirty)
 
+# The version the driver reports, the one in pkg/service/driver.go by default
+VERSION ?=
+LDFLAGS=-X version.Version=$(REV) -X main.version=$(REV)
+ifneq ($(VERSION),)
+LDFLAGS+=-X github.com/ovirt/csi-driver/pkg/service.VendorVersion=$(VERSION)
+endif
+
 all: build
 
 # Run tests
@@ -22,7 +29,7 @@ test-sanity:
 # Build the binary
 .PHONY: build
 build: verify
-	go build -trimpath=false -o $(BINDIR)/ovirt-csi-driver -ldflags '-X version.Version=$(REV) -X main.version=$(REV)' github.com/ovirt/csi-driver/cmd/ovirt-csi-driver
+	go build -trimpath=false -o $(BINDIR)/ovirt-csi-driver -ldflags '$(LDFLAGS)' github.com/ovirt/csi-driver/cmd/ovirt-csi-driver
 
 .PHONY: verify
 verify: fmt vet
@@ -35,6 +42,12 @@ vet:
 .PHONY: image
 image:
 	podman build . -f Dockerfile -t ${IMG}
+
+# Check that an image has everything the driver calls: make test-image IMG=<image> [ENGINE=docker]
+ENGINE ?= podman
+.PHONY: test-image
+test-image:
+	hack/test-image.sh $(ENGINE) $(IMG)
 
 .PHONY: vendor
 vendor:
