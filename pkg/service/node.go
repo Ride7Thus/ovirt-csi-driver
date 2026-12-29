@@ -1,15 +1,8 @@
 package service
 
 import (
-	"bufio"
-	"bytes"
-	"errors"
-	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
-	"time"
+	"sync"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	volumemanager "github.com/ovirt/csi-driver/pkg/utils"
@@ -21,9 +14,23 @@ import (
 	"k8s.io/utils/mount"
 )
 
+// DefaultMaxVolumesPerNode is above the default limit of 110 pods per node, so it
+// only stops the scheduler from piling up volumes on one VM. The engine itself
+// allows up to 16383 virtio_scsi disks.
+const DefaultMaxVolumesPerNode = 128
+
+// NodeService implements the node interface. It never talks to the oVirt engine:
+// everything it needs to know comes in the requests and from the devices.
 type NodeService struct {
-	nodeId      ovirtclient.VMID
-	ovirtClient ovirtclient.Client
+	nodeId ovirtclient.VMID
+	// MaxVolumesPerNode is reported to the scheduler. 0 means there is no limit.
+	MaxVolumesPerNode int64
+	// Mounter and Devices can be replaced before the driver starts, for tests.
+	Mounter mount.Interface
+	Devices DeviceManager
+
+	// stageLock serializes checking and mounting of staging paths.
+	stageLock sync.Mutex
 }
 
 var NodeCaps = []csi.NodeServiceCapability_RPC_Type{
@@ -32,137 +39,254 @@ var NodeCaps = []csi.NodeServiceCapability_RPC_Type{
 	csi.NodeServiceCapability_RPC_EXPAND_VOLUME,
 }
 
-func baseDevicePathByInterface(diskInterface ovirtclient.DiskInterface) (string, error) {
-	switch diskInterface {
-	case ovirtclient.DiskInterfaceVirtIO:
-		return "/dev/disk/by-id/virtio-", nil
-	case ovirtclient.DiskInterfaceVirtIOSCSI:
-		return "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_", nil
+// findDevice returns the device of the volume that the request refers to.
+func (n *NodeService) findDevice(volumeID string, publishContext map[string]string) (string, error) {
+	diskID := publishContext[PublishContextDiskID]
+	if diskID == "" {
+		// The volume was attached by a driver version that returned no publish context
+		diskID = volumeID
 	}
-	return "", errors.New("device type is unsupported")
+	device, err := n.Devices.FindDevice(diskID, publishContext[PublishContextDiskInterface])
+	if err != nil {
+		klog.Errorf("Failed to find the device of volume %s on node %s: %v", volumeID, n.nodeId, err)
+		return "", err
+	}
+	return device, nil
 }
 
-func (n *NodeService) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
-	vId := ovirtclient.DiskID(req.VolumeId)
-	if vId == "" {
-		return nil, fmt.Errorf("NodeStageVolumeRequest didn't contain required field VolumeId")
+func (n *NodeService) NodeStageVolume(_ context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+	volumeID := req.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodeStageVolumeRequest didn't contain required field VolumeId")
+	}
+	stagingPath := req.GetStagingTargetPath()
+	if stagingPath == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodeStageVolumeRequest didn't contain required field StagingTargetPath")
+	}
+	if req.GetVolumeCapability() == nil {
+		return nil, status.Error(codes.InvalidArgument, "NodeStageVolumeRequest didn't contain required field VolumeCapability")
 	}
 
-	klog.Infof("Staging volume %s with %+v", vId, req)
+	klog.Infof("Staging volume %s at %s", volumeID, stagingPath)
 
-	if req.VolumeCapability.GetBlock() != nil {
-		klog.Infof("Volume %s is a block volume, no need for staging", vId)
+	if req.GetVolumeCapability().GetBlock() != nil {
+		klog.Infof("Volume %s is a block volume, no need for staging", volumeID)
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
-	device, err := n.getDeviceByAttachmentId(ctx, vId, n.nodeId)
+	mounted, err := n.isMounted(stagingPath)
 	if err != nil {
-		klog.Errorf("Failed to fetch device by attachment-id for volume %s on node %s", vId, n.nodeId)
+		return nil, err
+	}
+	if mounted {
+		klog.Infof("Volume %s is already staged", volumeID)
+		return &csi.NodeStageVolumeResponse{}, nil
+	}
+
+	device, err := n.findDevice(volumeID, req.GetPublishContext())
+	if err != nil {
 		return nil, err
 	}
 
 	// is there a filesystem on this device?
-	var filesystem string
-	for i := 0; i < 5; i++ {
-		filesystem, err = getDeviceInfo(device)
-		if err == nil && filesystem != "" {
-			break
-		}
-		time.Sleep(1 * time.Second)
-	}
+	filesystem, err := n.Devices.GetFilesystem(device)
 	if err != nil {
-		klog.Errorf("Failed to fetch device info for volume %s on node %s", vId, n.nodeId)
+		klog.Errorf("Failed to fetch device info for volume %s on node %s", volumeID, n.nodeId)
 		return nil, err
 	}
-
+	mountCapability := req.GetVolumeCapability().GetMount()
 	if filesystem != "" {
-		klog.Infof("Detected fs %s, returning", filesystem)
-		return &csi.NodeStageVolumeResponse{}, nil
+		klog.Infof("Detected fs %s", filesystem)
+	} else {
+		// no filesystem - create it
+		fsType := mountCapability.GetFsType()
+		klog.Infof("Creating FS %s on device %s", fsType, device)
+		if err := n.Devices.MakeFilesystem(device, fsType); err != nil {
+			klog.Errorf("Could not create filesystem %s on %s", fsType, device)
+			return nil, err
+		}
 	}
 
-	fsType := req.VolumeCapability.GetMount().FsType
-	// no filesystem - create it
-	klog.Infof("Creating FS %s on device %s", fsType, device)
-	err = makeFS(device, fsType)
-	if err != nil {
-		klog.Errorf("Could not create filesystem %s on %s", fsType, device)
+	if err := n.mountStaging(device, stagingPath, mountCapability); err != nil {
 		return nil, err
 	}
-
 	return &csi.NodeStageVolumeResponse{}, nil
 }
 
-func (n *NodeService) NodeUnstageVolume(_ context.Context, _ *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+// mountStaging mounts the device at the staging path unless it is mounted already.
+func (n *NodeService) mountStaging(device string, stagingPath string, capability *csi.VolumeCapability_MountVolume) error {
+	n.stageLock.Lock()
+	defer n.stageLock.Unlock()
+
+	mounted, err := n.isMounted(stagingPath)
+	if err != nil || mounted {
+		return err
+	}
+	if err := os.MkdirAll(stagingPath, 0750); err != nil {
+		return status.Errorf(codes.Internal, "failed to create staging path %s: %v", stagingPath, err)
+	}
+	klog.Infof("Mounting device %s at staging path %s with FS type %s, options %v",
+		device, stagingPath, capability.GetFsType(), capability.GetMountFlags())
+	if err := n.Mounter.Mount(device, stagingPath, capability.GetFsType(), capability.GetMountFlags()); err != nil {
+		return status.Errorf(codes.Internal, "failed to mount %s at %s: %v", device, stagingPath, err)
+	}
+	return nil
+}
+
+func (n *NodeService) isMounted(path string) (bool, error) {
+	notMounted, err := n.Mounter.IsLikelyNotMountPoint(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, status.Errorf(codes.Internal, "failed to check if %s is mounted: %v", path, err)
+	}
+	return !notMounted, nil
+}
+
+func (n *NodeService) NodeUnstageVolume(_ context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+	if req.GetVolumeId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodeUnstageVolumeRequest didn't contain required field VolumeId")
+	}
+	stagingPath := req.GetStagingTargetPath()
+	if stagingPath == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodeUnstageVolumeRequest didn't contain required field StagingTargetPath")
+	}
+
+	n.stageLock.Lock()
+	defer n.stageLock.Unlock()
+	// Block volumes and volumes staged by older driver versions are not mounted there
+	mounted, err := n.isMounted(stagingPath)
+	if err != nil {
+		return nil, err
+	}
+	if mounted {
+		klog.Infof("Unmounting staging path %s", stagingPath)
+		if err := n.Mounter.Unmount(stagingPath); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to unmount %s: %v", stagingPath, err)
+		}
+	}
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
-func (n *NodeService) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
-	vId := ovirtclient.DiskID(req.VolumeId)
-	if vId == "" {
-		return nil, fmt.Errorf("NodeStageVolumeRequest didn't contain required field VolumeId")
+func (n *NodeService) NodePublishVolume(_ context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+	volumeID := req.GetVolumeId()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodePublishVolumeRequest didn't contain required field VolumeId")
 	}
-	device, err := n.getDeviceByAttachmentId(ctx, vId, n.nodeId)
-	if err != nil {
-		klog.Errorf("Failed to fetch device by attachment-id for volume %s on node %s", vId, n.nodeId)
-		return nil, err
-	}
-
-	if req.VolumeCapability.GetBlock() != nil {
-		return n.publishBlockVolume(req, device)
-	}
-
 	targetPath := req.GetTargetPath()
-	err = os.MkdirAll(targetPath, 0644)
-	if err != nil {
-		return nil, errors.New(err.Error())
+	if targetPath == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodePublishVolumeRequest didn't contain required field TargetPath")
+	}
+	if req.GetVolumeCapability() == nil {
+		return nil, status.Error(codes.InvalidArgument, "NodePublishVolumeRequest didn't contain required field VolumeCapability")
 	}
 
-	fsType := req.VolumeCapability.GetMount().FsType
-	klog.Infof("Mounting devicePath %s, on targetPath: %s with FS type: %s",
-		device, targetPath, fsType)
-	mounter := mount.New("")
-	err = mounter.Mount(device, targetPath, fsType, []string{})
+	mounted, err := n.isMounted(targetPath)
 	if err != nil {
-		klog.Errorf("Failed mounting %v", err)
 		return nil, err
 	}
+	if mounted {
+		klog.Infof("Volume %s is already published at %s", volumeID, targetPath)
+		return &csi.NodePublishVolumeResponse{}, nil
+	}
 
+	if req.GetVolumeCapability().GetBlock() != nil {
+		return n.publishBlockVolume(req)
+	}
+	return n.publishMountVolume(req)
+}
+
+// bindOptions returns the options for mounting the volume at the target path. The read-only
+// flag belongs to this mount only, other pods on the node may use the volume for writing.
+func bindOptions(req *csi.NodePublishVolumeRequest) []string {
+	options := []string{"bind"}
+	if req.GetReadonly() ||
+		req.GetVolumeCapability().GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY {
+		options = append(options, "ro")
+	}
+	return options
+}
+
+func (n *NodeService) publishMountVolume(req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+	stagingPath, targetPath := req.GetStagingTargetPath(), req.GetTargetPath()
+	if stagingPath == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodePublishVolumeRequest didn't contain required field StagingTargetPath")
+	}
+	mountCapability := req.GetVolumeCapability().GetMount()
+
+	staged, err := n.isMounted(stagingPath)
+	if err != nil {
+		return nil, err
+	}
+	if !staged {
+		// Older driver versions didn't mount anything when staging. If the driver was
+		// upgraded while the volume was staged, the staging has to be completed here.
+		device, err := n.findDevice(req.GetVolumeId(), req.GetPublishContext())
+		if err != nil {
+			return nil, err
+		}
+		if err := n.mountStaging(device, stagingPath, mountCapability); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := os.MkdirAll(targetPath, 0750); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to create target path %s: %v", targetPath, err)
+	}
+	// Changing the options of a bind mount resets those that are not repeated
+	options := append(bindOptions(req), mountCapability.GetMountFlags()...)
+	klog.Infof("Mounting %s at %s with options %v", stagingPath, targetPath, options)
+	if err := n.Mounter.Mount(stagingPath, targetPath, "", options); err != nil {
+		return nil, n.cleanupFailedPublish(targetPath, err)
+	}
 	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+func (n *NodeService) publishBlockVolume(req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+	device, err := n.findDevice(req.GetVolumeId(), req.GetPublishContext())
+	if err != nil {
+		return nil, err
+	}
+	targetPath := req.GetTargetPath()
+	klog.Infof("Publishing block volume, device: %s, target path: %s", device, targetPath)
+	file, err := os.OpenFile(targetPath, os.O_CREATE, os.FileMode(0644))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "Failed to create targetPath %s, err: %v", targetPath, err)
+	}
+	file.Close()
+
+	if err := n.Mounter.Mount(device, targetPath, "", bindOptions(req)); err != nil {
+		return nil, n.cleanupFailedPublish(targetPath, err)
+	}
+	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// cleanupFailedPublish removes the target path. A bind mount is made read-only in a second
+// step. If that step fails the volume is left mounted for writing, and a retry of the request
+// would take it for published.
+func (n *NodeService) cleanupFailedPublish(targetPath string, mountErr error) error {
+	klog.Errorf("Failed mounting %v", mountErr)
+	if err := mount.CleanupMountPoint(targetPath, n.Mounter, false); err != nil {
+		return status.Errorf(codes.Internal, "Failed to remove mount target %v, err: %v, mount error: %v", targetPath, err, mountErr)
+	}
+	return status.Errorf(codes.Internal, "Failed to mount at %v, err: %v", targetPath, mountErr)
 }
 
 func (n *NodeService) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
-	mounter := mount.New("")
-	klog.Infof("Unmounting %s", req.GetTargetPath())
-	err := mounter.Unmount(req.GetTargetPath())
-	if err != nil {
+	if req.GetVolumeId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodeUnpublishVolumeRequest didn't contain required field VolumeId")
+	}
+	targetPath := req.GetTargetPath()
+	if targetPath == "" {
+		return nil, status.Error(codes.InvalidArgument, "NodeUnpublishVolumeRequest didn't contain required field TargetPath")
+	}
+	klog.Infof("Unmounting %s", targetPath)
+	if err := mount.CleanupMountPoint(targetPath, n.Mounter, false); err != nil {
 		klog.Infof("Failed to unmount")
-		return nil, err
+		return nil, status.Errorf(codes.Internal, "failed to unmount %s: %v", targetPath, err)
 	}
-
 	return &csi.NodeUnpublishVolumeResponse{}, nil
-}
-
-func (n *NodeService) publishBlockVolume(req *csi.NodePublishVolumeRequest, device string) (*csi.NodePublishVolumeResponse, error) {
-	klog.Infof("Publishing block volume, device: %s, req: %+v", device, req)
-	file, err := os.OpenFile(req.TargetPath, os.O_CREATE, os.FileMode(0644))
-	defer file.Close()
-	if err != nil {
-		if !os.IsExist(err) {
-			return nil, status.Errorf(codes.Internal, "Failed to create targetPath %s, err: %v", req.TargetPath, err)
-		}
-	}
-
-	mounter := mount.New("")
-	err = mounter.Mount(device, req.TargetPath, "", []string{"bind"})
-	if err != nil {
-		if removeErr := os.Remove(req.TargetPath); removeErr != nil {
-			return nil, status.Errorf(codes.Internal, "Failed to remove mount target %v, err: %v, mount error: %v", req.TargetPath, removeErr, err)
-		}
-
-		return nil, status.Errorf(codes.Internal, "Failed to mount %v at %v, err: %v", device, req.TargetPath, err)
-	}
-
-	return &csi.NodePublishVolumeResponse{}, nil
 }
 
 func (n *NodeService) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
@@ -230,43 +354,27 @@ func (n *NodeService) NodeGetVolumeStats(_ context.Context, req *csi.NodeGetVolu
 }
 
 func (n *NodeService) NodeExpandVolume(_ context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
+	if req.GetVolumeId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID must be provided")
+	}
 	volumePath := req.GetVolumePath()
 	if len(volumePath) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "volume path must be provided")
 	}
-	volumeCapability := req.GetVolumeCapability()
-	if len(volumePath) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "volume capability must be provided")
+	if req.GetVolumeCapability().GetBlock() != nil {
+		return &csi.NodeExpandVolumeResponse{}, nil
 	}
-	var resizeCmd string
-	fsType := volumeCapability.GetMount().FsType
-	if strings.HasPrefix(fsType, "ext") {
-		resizeCmd = "resize2fs"
-	} else if strings.HasPrefix(fsType, "xfs") {
-		resizeCmd = "xfs_growfs"
-	} else {
-		return nil, status.Error(codes.InvalidArgument, "fsType is neither xfs or ext[234]")
-	}
-	klog.Infof("Resizing filesystem %s mounted on %s with %s", fsType, volumePath, resizeCmd)
-
-	device, err := getDeviceByMountPoint(volumePath)
-	if err != nil {
+	if err := n.Devices.ResizeFilesystem(volumePath, req.GetVolumeCapability().GetMount().GetFsType()); err != nil {
 		return nil, err
 	}
-
-	cmd := exec.Command(resizeCmd, device)
-	err = cmd.Run()
-	var exitError *exec.ExitError
-	if err != nil && errors.As(err, &exitError) {
-		return nil, status.Error(codes.Internal, err.Error()+" resize failed with "+exitError.Error())
-	}
-
-	klog.Infof("Resized %s filesystem on device %s)", fsType, device)
 	return &csi.NodeExpandVolumeResponse{}, nil
 }
 
 func (n *NodeService) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
-	return &csi.NodeGetInfoResponse{NodeId: string(n.nodeId)}, nil
+	return &csi.NodeGetInfoResponse{
+		NodeId:            string(n.nodeId),
+		MaxVolumesPerNode: n.MaxVolumesPerNode,
+	}, nil
 }
 
 func (n *NodeService) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
@@ -284,142 +392,4 @@ func (n *NodeService) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilit
 		)
 	}
 	return &csi.NodeGetCapabilitiesResponse{Capabilities: caps}, nil
-}
-
-func (n *NodeService) getDeviceByAttachmentId(
-	ctx context.Context,
-	volumeID ovirtclient.DiskID,
-	nodeID ovirtclient.VMID,
-) (string, error) {
-	attachment, err := diskAttachmentByVmAndDisk(ctx, n.ovirtClient, nodeID, volumeID)
-	if err != nil {
-		return "", fmt.Errorf("failed finding disk attachment, error: %w", err)
-	}
-	if attachment == nil {
-		return "", fmt.Errorf("attachment wasn't found for VM %s", nodeID)
-	}
-
-	klog.Infof("Extracting pvc volume name %s", volumeID)
-	disk, err := attachment.Disk()
-	if err != nil {
-		if isNotFound(err) {
-			return "", fmt.Errorf("disk was not found for attachment %s, error: %w", attachment.ID(), err)
-		}
-		return "", fmt.Errorf("error while retrieving disk from attachment, error: %w", err)
-	}
-	klog.Infof("Extracted disk ID from PVC %s", disk.ID())
-
-	baseDevicePath, err := baseDevicePathByInterface(attachment.DiskInterface())
-	if err != nil {
-		return "", err
-	}
-
-	// verify the device path exists
-	device := baseDevicePath + string(disk.ID())
-	_, err = os.Stat(device)
-	if err == nil {
-		klog.Infof("Device path %s exists", device)
-		return device, nil
-	}
-
-	if os.IsNotExist(err) {
-		// try with short disk ID, where the serial ID is only 20 chars long (controlled by udev)
-		shortDevice := baseDevicePath + string(disk.ID())[:20]
-		_, err = os.Stat(shortDevice)
-		if err == nil {
-			klog.Infof("Device path %s exists", shortDevice)
-			return shortDevice, nil
-		}
-	}
-	klog.Errorf("Device path for disk ID %s does not exists", disk.ID())
-	return "", errors.New("device was not found")
-}
-
-// getDeviceInfo will return the first Device which is a partition and its filesystem.
-// if the given Device disk has no partition then an empty zero valued device will return
-func getDeviceInfo(device string) (string, error) {
-	devicePath, err := filepath.EvalSymlinks(device)
-	if err != nil {
-		klog.Errorf("Unable to evaluate symlink for device %s", device)
-		return "", errors.New(err.Error())
-	}
-
-	// wait for kernel to process events when new device added
-	klog.Info("running udevadm settle")
-	cmd0 := exec.Command("udevadm", "settle")
-	cmd0.Output()
-
-	// Check if device exists.  That is all we use lsblk for, it doesn't return type correctly
-	klog.Info("lsblk -nro FSTYPE ", devicePath)
-	cmd := exec.Command("lsblk", "-nro", "FSTYPE", devicePath)
-	out, err := cmd.Output()
-	exitError, incompleteCmd := err.(*exec.ExitError)
-	if err != nil && incompleteCmd {
-		return "", errors.New(err.Error() + "lsblk failed with " + string(exitError.Stderr))
-	}
-
-	// Device exists, now check if it formatted
-	klog.Infof("blkid -s TYPE -o value %s", devicePath)
-	cmd = exec.Command("blkid", "-s", "TYPE", "-o", "value", devicePath)
-	klog.Infof("Running %s", cmd.String())
-	out, err = cmd.Output()
-	exitError, incompleteCmd = err.(*exec.ExitError)
-	if err != nil && exitError.ExitCode() != 0 {
-		if exitError.ExitCode() == 2 {
-			// device (e.g. /dev/sdb) exists, but it is not formated
-			return "", nil
-		}
-		klog.Infof("blkid failed with %d", exitError.ExitCode())
-		return "", errors.New(err.Error() + "blkid failed with " + string(exitError.Stderr))
-	}
-
-	reader := bufio.NewReader(bytes.NewReader(out))
-	line, _, err := reader.ReadLine()
-	if err != nil {
-		klog.Errorf("Error occured while trying to read blkid output")
-		return "", err
-	}
-	klog.Infof("blkid returned %s", string(line))
-
-	return string(line), nil
-}
-
-func makeFS(device string, fsType string) error {
-	// caution, use force flag when creating the filesystem if it doesn't exit.
-	klog.Infof("Mounting device %s, with FS %s", device, fsType)
-
-	var cmd *exec.Cmd
-	var stdout, stderr bytes.Buffer
-	if strings.HasPrefix(fsType, "ext") {
-		cmd = exec.Command("mkfs", "-F", "-t", fsType, device)
-	} else if strings.HasPrefix(fsType, "xfs") {
-		cmd = exec.Command("mkfs", "-t", fsType, "-f", device)
-	} else {
-		return errors.New(fsType + " is not supported, only xfs and ext are supported")
-	}
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	exitError, incompleteCmd := err.(*exec.ExitError)
-	if err != nil && incompleteCmd {
-		klog.Errorf("stdout: %s", string(stdout.Bytes()))
-		klog.Errorf("stderr: %s", string(stderr.Bytes()))
-		return errors.New(err.Error() + " mkfs failed with " + exitError.Error())
-	}
-
-	return nil
-}
-
-func getDeviceByMountPoint(mp string) (string, error) {
-	out, err := exec.Command("findmnt", "-nfc", mp).Output()
-	if err != nil {
-		return "", fmt.Errorf("error: %v\n", err)
-	}
-
-	s := strings.Fields(string(out))
-	if len(s) < 2 {
-		return "", fmt.Errorf("could not parse command output: >%s<", string(out))
-	}
-	return s[1], nil
 }

@@ -3,7 +3,7 @@ package service
 import (
 	ovirtclient "github.com/ovirt/go-ovirt-client/v2"
 	"k8s.io/klog"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"k8s.io/utils/mount"
 )
 
 var (
@@ -16,32 +16,35 @@ type OvirtCSIDriver struct {
 	*IdentityService
 	*ControllerService
 	*NodeService
-	nodeId      string
-	ovirtClient ovirtclient.Client
-	Client      client.Client
 }
 
-// NewOvirtCSIDriver creates a driver instance
+// NewOvirtCSIDriver creates a driver instance. With a node ID it serves the node service,
+// which works without the oVirt engine, so ovirtClient is not used and may be nil. Without
+// a node ID it serves the controller service.
 func NewOvirtCSIDriver(ovirtClient ovirtclient.Client, nodeId ovirtclient.VMID) *OvirtCSIDriver {
+	if nodeId != "" {
+		klog.Info("Creating driver for node")
+		return &OvirtCSIDriver{
+			IdentityService: &IdentityService{withoutEngine: true},
+			NodeService: &NodeService{
+				nodeId:            nodeId,
+				MaxVolumesPerNode: DefaultMaxVolumesPerNode,
+				Mounter:           mount.New(""),
+				Devices:           &linuxDeviceManager{directory: deviceDirectory},
+			},
+		}
+	}
+
 	d := &OvirtCSIDriver{
 		IdentityService: &IdentityService{
 			ovirtClient:        ovirtClient,
 			TokenRenewalPolicy: ovirtclient.ReconnectPolicy{LifetimePercentage: 90},
 		},
-		ovirtClient: ovirtClient,
 	}
-	if ovirtClient == nil {
-		return d
-	}
-
-	if string(nodeId) == "" {
+	if ovirtClient != nil {
 		klog.Info("Creating driver for controller")
-		d.ControllerService = &ControllerService{ovirtClient: ovirtClient}
-	} else {
-		klog.Info("Creating driver for node")
-		d.NodeService = &NodeService{nodeId: nodeId, ovirtClient: ovirtClient}
+		d.ControllerService = &ControllerService{backend: newEngineBackend(ovirtClient)}
 	}
-
 	return d
 }
 

@@ -19,6 +19,8 @@ type IdentityService struct {
 	ovirtClient ovirtclient.Client
 	// TokenRenewalPolicy is configured before the driver starts serving probes.
 	TokenRenewalPolicy ovirtclient.ReconnectPolicy
+	// withoutEngine is set for the node service, which doesn't need the engine to work.
+	withoutEngine bool
 }
 
 // GetPluginInfo returns the vendor name and version - set in build time
@@ -51,8 +53,11 @@ func (i *IdentityService) GetPluginCapabilities(context.Context, *csi.GetPluginC
 	}, nil
 }
 
-// Probe checks the state of the connection to ovirt-engine
+// Probe checks the state of the connection to ovirt-engine if the driver uses it
 func (i *IdentityService) Probe(_ context.Context, _ *csi.ProbeRequest) (*csi.ProbeResponse, error) {
+	if i.withoutEngine {
+		return &csi.ProbeResponse{Ready: &wrappers.BoolValue{Value: true}}, nil
+	}
 	if i.ovirtClient == nil {
 		return nil, status.Error(codes.FailedPrecondition, "Could not initialize connection to ovirt-engine")
 	}

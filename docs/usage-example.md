@@ -14,7 +14,7 @@ Before using the ovirt-csi-driver, you need to create a StorageClass that uses t
 You need to specify the following:
 * provisioner - this must be set to csi.ovirt.org, which is the CsiDriver name.
 * storageDomainName - this is the name of your OLVM storage domain where PV volumes will be created.  This domain must exist.  
-* thinProvisioning - set true or false  
+* thinProvisioning - set true or false.  The default is true.  
 * fsType - set file system type.  The driver will format the volume if there is no file system.  
 
 Create the StorageClass yaml file.  
@@ -231,6 +231,52 @@ In addition, the document also describes the steps required for manually install
 the catalog.
 
 
+# Controller and node services
+
+The driver binary serves one of the two CSI services, depending on its arguments:
+
+* Without `--node-name` it serves the controller service, which creates, attaches and expands
+  disks. It needs the oVirt configuration (`OVIRT_CONFIG` or `~/.ovirt/ovirt-config.yaml`).
+* With `--node-name` it serves the node service, which formats and mounts disks. It never connects
+  to the oVirt engine and ignores the oVirt configuration, so the oVirt Secret and the
+  `--prepare-ovirt-config` init container can be removed from the node DaemonSet. Its readiness
+  doesn't depend on the engine. It still needs access to the Kubernetes API to read its Node object.
+
+The controller tells the node how to find a disk in the publish context of the volume:
+
+| Key | Value |
+|---|---|
+| `diskId` | oVirt disk ID, which is the serial number of the device in the VM |
+| `diskInterface` | oVirt disk interface, `virtio_scsi` for the disks attached by the driver |
+
+For a volume without a publish context, attached by an older version of the controller, the node uses
+the volume ID as the disk ID and looks for a `virtio_scsi` and then for a `virtio` device. The controller
+and the nodes can therefore be upgraded in any order, without detaching volumes.
+
+`--max-volumes-per-node` (128 by default) limits the number of volumes that the scheduler places on a
+node. Set it to 0 for no limit.
+
+# Mount options
+
+`mountOptions` of the StorageClass are applied when the volume is mounted on the node. Earlier versions
+of the driver ignored them, so check the existing PersistentVolumes before the upgrade: a volume with an
+invalid option was mounted before, but fails to mount now. `readOnly` of the volume in a Pod is applied to
+this Pod only, other Pods on the same node can still write to the volume.
+
+# Creating many volumes
+
+The driver creates disks concurrently, as many as the external-provisioner requests with its
+`--worker-threads` argument. When a disk profile is used, the space of the disks that are still being
+created is subtracted from the free space of their storage domains, so that a burst of requests is spread
+across the domains of the profile.
+
+# Tests
+
+```shell
+make test         # unit tests
+make test-sanity  # csi-sanity with a mock oVirt engine, a separate Go module in test/sanity
+```
+
 # Token renewal
 
 The CSI Identity `Probe` checks the access token's JWT `exp` claim before testing
@@ -269,7 +315,8 @@ positive Go durations, such as `30s`, `5m`, or `1h30m`. Supplying both arguments
 including an explicitly supplied default percentage, rejects startup before any
 API connection is created. Omitting both retains the 90-percent default.
 The configured policy is logged at startup; deadline checks are logged at
-verbosity 4. The arguments apply to controller and node driver processes.
+verbosity 4. The arguments have no effect on node driver processes, which don't
+connect to the engine.
 
 Interval mode measures elapsed time from receipt of the token, independent of
 JWT `iat` and `exp`, and also supports opaque tokens. It does not shorten the

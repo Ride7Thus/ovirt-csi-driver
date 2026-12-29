@@ -34,6 +34,9 @@ func NewClient() (ovirtclient.Client, error) {
 		nil,
 		nil,
 	)
+	if err != nil {
+		return nil, fmt.Errorf("error creating ovirt client: %w", err)
+	}
 
 	return client, nil
 }

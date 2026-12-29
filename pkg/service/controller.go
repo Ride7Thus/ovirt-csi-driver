@@ -2,34 +2,18 @@ package service
 
 import (
 	"fmt"
-	"strconv"
-	"sync"
-	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
-	"github.com/ovirt/csi-driver/pkg/config"
-	"github.com/ovirt/csi-driver/pkg/ovirt/diskprofile"
-	ovirtclient "github.com/ovirt/go-ovirt-client/v2"
 	"golang.org/x/net/context"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog"
 )
 
-const (
-	ParameterDiskProfileName              = "diskProfileName"
-	ParameterStorageDomainSelectionPolicy = "storageDomainSelectionPolicy"
-	ParameterStorageDomainName            = "storageDomainName"
-	ParameterThinProvisioning             = "thinProvisioning"
-	minimumDiskSize                       = 1 * 1024 * 1024
-)
-
 // ControllerService implements the controller interface
 type ControllerService struct {
-	ovirtClient ovirtclient.Client
+	backend StorageBackend
 }
-
-var createMutex sync.Mutex
 
 var ControllerCaps = []csi.ControllerServiceCapability_RPC_Type{
 	csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
@@ -39,279 +23,122 @@ var ControllerCaps = []csi.ControllerServiceCapability_RPC_Type{
 
 // CreateVolume creates the disk for the request, unattached from any VM
 func (c *ControllerService) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
-	diskName := req.Name
-	klog.Infof("Requesting mutex to create disk %s", diskName)
-	createMutex.Lock()
-	klog.Infof("Acquired mutex to create disk %s", diskName)
+	if len(req.GetName()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "error required request parameter Name was not provided")
+	}
+	if len(req.GetVolumeCapabilities()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "error required request parameter VolumeCapabilities was not provided")
+	}
+	if err := checkVolumeCapabilities(req.GetVolumeCapabilities()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
-	// Start go-routine that will watch to release the mutex when the disk reaches OK status
-	go waitForDiskStatusOK(c, ctx, diskName, &createMutex)
-
-	storageDomainName, err := getStorageDomainName(req)
+	requiredSize := req.GetCapacityRange().GetRequiredBytes()
+	volume, err := c.backend.CreateVolume(ctx, VolumeSpec{
+		Name:       req.GetName(),
+		SizeBytes:  requiredSize,
+		Parameters: req.GetParameters(),
+	})
 	if err != nil {
+		klog.Error(err.Error())
 		return nil, err
 	}
-	klog.Infof("Creating disk %s for storage domain %s", diskName, storageDomainName)
-	if storageDomainName == "" {
-		return nil, fmt.Errorf("error: unable to determine storage domain name")
-	}
-	if len(diskName) == 0 {
-		return nil, fmt.Errorf("error required request parameter Name was not provided")
-	}
-	thinProvisioning, err := strconv.ParseBool(req.Parameters[ParameterThinProvisioning])
-	if req.Parameters[ParameterThinProvisioning] == "" {
-		// In case thin provisioning is not set, we default to true
-		thinProvisioning = true
-	}
-	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to parse storage class field %s, expected 'true' or 'false' but got %s",
-			ParameterThinProvisioning, req.Parameters[ParameterThinProvisioning])
-	}
-	// Check access mode
-	for _, capability := range req.GetVolumeCapabilities() {
-		if capability.AccessMode.Mode != csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY &&
-			capability.AccessMode.Mode != csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER {
-			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("unsupported access mode %s, currently only RWO is supported", capability.AccessMode.Mode))
-		}
-	}
-	requiredSize := req.CapacityRange.GetRequiredBytes()
-	// Check if a disk with the same name already exist
-	disks, err := c.ovirtClient.ListDisksByAlias(diskName, ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		msg := fmt.Errorf("error while finding disk %s by name, error: %w", diskName, err)
-		klog.Error(msg.Error())
-		return nil, msg
-	}
-	if len(disks) > 1 {
-		msg := fmt.Errorf(
-			"found more then one disk with the name %s,"+
-				"please contanct the oVirt admin to check the name duplication", diskName)
-		klog.Error(msg.Error())
-		return nil, msg
-	}
-	var disk ovirtclient.Disk
-	// If disk doesn't already exist then create it
-	if len(disks) == 0 {
-		disk, err = c.createDisk(ctx, diskName, storageDomainName, requiredSize, thinProvisioning)
-		if err != nil {
-			klog.Error(err.Error())
-			return nil, err
-		}
-	} else {
-		disk = disks[0]
-		klog.Infof("Disk %s already exists with status %s", diskName, disk.Status())
+	// The volume may have been created earlier by a request with another size
+	if volume.SizeBytes < requiredSize {
+		return nil, status.Errorf(codes.AlreadyExists,
+			"volume %s already exists with size %d, which is less than the requested %d",
+			req.GetName(), volume.SizeBytes, requiredSize)
 	}
 	return &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{
-			CapacityBytes: int64(disk.ProvisionedSize()),
-			VolumeId:      string(disk.ID()),
+			CapacityBytes: volume.SizeBytes,
+			VolumeId:      volume.ID,
 		},
 	}, nil
 }
 
-func waitForDiskStatusOK(c *ControllerService, ctx context.Context, diskName string, mtx *sync.Mutex) {
-	klog.Infof("Starting waitForDiskStatusOK for disk %s", diskName)
-	var retryCount = 0
-	for {
-		if mtx.TryLock() {
-			// The lock was released outside this routine (due to an error)
-			klog.Infof("Exiting waitForDiskStatusOK for disk %s due to an error outside this function", diskName)
-			mtx.Unlock()
-			return
+// checkVolumeCapabilities returns an error if any of the capabilities is not supported
+func checkVolumeCapabilities(capabilities []*csi.VolumeCapability) error {
+	for _, capability := range capabilities {
+		switch mode := capability.GetAccessMode().GetMode(); mode {
+		case csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
+			csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER:
+		default:
+			return fmt.Errorf("unsupported access mode %s, currently only RWO is supported", mode)
 		}
-		// Release the lock if the disk status is OK
-		disks, err := c.ovirtClient.ListDisksByAlias(diskName, ovirtclient.ContextStrategy(ctx))
-		if err != nil {
-			klog.Errorf("exiting waitForDiskStatusOK due to error while finding disk %s by name, error: %s", diskName, err.Error())
-			mtx.Unlock()
-			return
-		}
-		if len(disks) > 1 {
-			klog.Errorf("exiting waitForDiskStatusOK because found more than one disk with the name %s. Please contact the oVirt admin about name duplication.", diskName)
-			mtx.Unlock()
-			return
-		}
-		if len(disks) == 1 && disks[0].Status() == ovirtclient.DiskStatusOK {
-			klog.Infof("Releasing mutex for disk %s because status is OK", diskName)
-			mtx.Unlock()
-			return
-		}
-
-		// Give up after 20 seconds
-		retryCount++
-		if retryCount > 40 {
-			klog.Infof("Releasing mutex for disk %s because timed out waiting for disk to reach OK status", diskName)
-			mtx.Unlock()
-			return
-		}
-
-		// Wait and try again
-		time.Sleep(500 * time.Millisecond)
 	}
-}
-
-func (c *ControllerService) createDisk(
-	ctx context.Context, diskName string, storageDomainName string,
-	size int64, thinProvisioning bool) (ovirtclient.Disk, error) {
-	var err error
-	params := ovirtclient.CreateDiskParams()
-	params, err = params.WithSparse(thinProvisioning)
-	if err != nil {
-		return nil, err
-	}
-	params, err = params.WithAlias(diskName)
-	if err != nil {
-		return nil, err
-	}
-
-	provisionedSize := size
-	if provisionedSize < minimumDiskSize {
-		provisionedSize = minimumDiskSize
-	}
-
-	sd, err := getStorageDomainByName(ctx, c.ovirtClient, storageDomainName)
-	if err != nil {
-		return nil, fmt.Errorf("failed searching for storage domain with name %s, error: %w", storageDomainName, err)
-	}
-	imageFormat := handleCreateVolumeImageFormat(sd.StorageType(), thinProvisioning)
-
-	disk, err := c.ovirtClient.CreateDisk(
-		sd.ID(),
-		imageFormat,
-		uint64(provisionedSize),
-		params,
-		ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		return nil, fmt.Errorf("creating oVirt disk %s, error: %w", diskName, err)
-	}
-	klog.Infof("Finished creating disk %s for storage domain %s", diskName, sd.Name())
-	return disk, nil
-
-}
-
-func handleCreateVolumeImageFormat(
-	storageType ovirtclient.StorageDomainType,
-	thinProvisioning bool) ovirtclient.ImageFormat {
-	// Use COW disk format only when thin provisioning is requested and storage domain
-	// is a non file storage type (for example ISCSI)
-	if !isFileDomain(storageType) && thinProvisioning {
-		return ovirtclient.ImageFormatCow
-	} else {
-		return ovirtclient.ImageFormatRaw
-	}
+	return nil
 }
 
 // DeleteVolume removed the disk from oVirt
 func (c *ControllerService) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
-	vId := ovirtclient.DiskID(req.VolumeId)
-	if len(vId) == 0 {
-		return nil, fmt.Errorf("error required paramater VolumeId wasn't set")
+	if len(req.GetVolumeId()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "error required paramater VolumeId wasn't set")
 	}
-	klog.Infof("Removing disk %s", vId)
-
-	// idempotence first - see if disk already exists, ovirt creates disk by name(alias in ovirt as well)
-	// Check if a disk with the same name already exist
-	_, err := c.ovirtClient.GetDisk(vId, ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		if isNotFound(err) {
-			// if disk doesn't exist we're done
-			return &csi.DeleteVolumeResponse{}, nil
-		}
-		msg := fmt.Errorf("error while finding disk %s by id, error: %w", vId, err)
-		klog.Error(msg.Error())
-		return nil, msg
+	if err := c.backend.DeleteVolume(ctx, req.GetVolumeId()); err != nil {
+		klog.Error(err.Error())
+		return nil, err
 	}
-
-	err = c.ovirtClient.RemoveDisk(vId, ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		msg := fmt.Errorf("failed removing disk %s by id, error: %w", vId, err)
-		klog.Error(msg.Error())
-		return nil, msg
-	}
-	klog.Infof("Finished removing disk %s", vId)
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
 // ControllerPublishVolume takes a volume, which is an oVirt disk, and attaches it to a node, which is an oVirt VM.
+// The response tells the node how to find the device, so that the node doesn't have to ask the engine.
 func (c *ControllerService) ControllerPublishVolume(
 	ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
-	vId := ovirtclient.DiskID(req.VolumeId)
-	if len(vId) == 0 {
-		return nil, fmt.Errorf("error required request paramater VolumeId wasn't set")
+	if len(req.GetVolumeId()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "error required request paramater VolumeId wasn't set")
 	}
-	nId := ovirtclient.VMID(req.NodeId)
-	if len(nId) == 0 {
-		return nil, fmt.Errorf("error required request paramater NodeId wasn't set")
+	if len(req.GetNodeId()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "error required request paramater NodeId wasn't set")
 	}
-	klog.Infof("Attaching Disk %s to VM %s", vId, nId)
-	da, err := diskAttachmentByVmAndDisk(ctx, c.ovirtClient, nId, vId)
+	if req.GetVolumeCapability() == nil {
+		return nil, status.Error(codes.InvalidArgument, "error required request paramater VolumeCapability wasn't set")
+	}
+	attachment, err := c.backend.AttachVolume(ctx, req.GetVolumeId(), req.GetNodeId())
 	if err != nil {
-		msg := fmt.Errorf("failed finding disk attachment, error: %w", err)
-		klog.Error(msg.Error())
-		return nil, msg
-	}
-	if da != nil {
-		klog.Infof("Disk %s is already attached to VM %s, returning OK", vId, nId)
-		return &csi.ControllerPublishVolumeResponse{}, nil
-	}
-	params := ovirtclient.CreateDiskAttachmentParams()
-	params, err = params.WithActive(true)
-	if err != nil {
+		klog.Error(err.Error())
 		return nil, err
 	}
-	params, err = params.WithBootable(false)
-	if err != nil {
-		return nil, err
-	}
-	_, err = c.ovirtClient.CreateDiskAttachment(
-		nId,
-		vId,
-		ovirtclient.DiskInterfaceVirtIOSCSI,
-		params,
-		ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		msg := fmt.Errorf("failed creating disk attachment, error: %w", err)
-		klog.Error(msg.Error())
-		return nil, msg
-	}
-	klog.Infof("Attached Disk %v to VM %s", vId, nId)
-	return &csi.ControllerPublishVolumeResponse{}, nil
+	return &csi.ControllerPublishVolumeResponse{PublishContext: attachment.publishContext()}, nil
 }
 
 // ControllerUnpublishVolume detaches the disk from the VM.
 func (c *ControllerService) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
-	vId := ovirtclient.DiskID(req.VolumeId)
-	if len(vId) == 0 {
-		return nil, fmt.Errorf("error required request paramater VolumeId wasn't set")
+	if len(req.GetVolumeId()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "error required request paramater VolumeId wasn't set")
 	}
-	nId := ovirtclient.VMID(req.NodeId)
-	if len(nId) == 0 {
-		return nil, fmt.Errorf("error required request paramater NodeId wasn't set")
+	if len(req.GetNodeId()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "error required request paramater NodeId wasn't set")
 	}
-	klog.Infof("Detaching Disk %s from VM %s", vId, nId)
-	attachment, err := diskAttachmentByVmAndDisk(ctx, c.ovirtClient, nId, vId)
-	if err != nil {
-		msg := fmt.Errorf("failed finding disk attachment, error: %w", err)
-		klog.Error(msg.Error())
-		return nil, msg
-	}
-	if attachment == nil {
-		klog.Infof("Disk attachment %s for VM %s already detached, returning OK", vId, nId)
-		return &csi.ControllerUnpublishVolumeResponse{}, nil
-	}
-	err = c.ovirtClient.RemoveDiskAttachment(nId, attachment.ID(), ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		msg := fmt.Errorf("failed removing disk attachment %s, error: %w", attachment.ID(), err)
-		klog.Error(msg.Error())
-		return nil, msg
+	if err := c.backend.DetachVolume(ctx, req.GetVolumeId(), req.GetNodeId()); err != nil {
+		klog.Error(err.Error())
+		return nil, err
 	}
 	return &csi.ControllerUnpublishVolumeResponse{}, nil
 }
 
-// ValidateVolumeCapabilities - Not implemented yet
-func (c *ControllerService) ValidateVolumeCapabilities(context.Context, *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "")
+// ValidateVolumeCapabilities confirms the capabilities if all of them are supported
+func (c *ControllerService) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+	if len(req.GetVolumeId()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "Volume ID not provided")
+	}
+	if len(req.GetVolumeCapabilities()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "Volume capabilities not provided")
+	}
+	if _, err := c.backend.GetVolume(ctx, req.GetVolumeId()); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeCapabilities(req.GetVolumeCapabilities()); err != nil {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: err.Error()}, nil
+	}
+	return &csi.ValidateVolumeCapabilitiesResponse{
+		Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
+			VolumeContext:      req.GetVolumeContext(),
+			VolumeCapabilities: req.GetVolumeCapabilities(),
+			Parameters:         req.GetParameters(),
+		},
+	}, nil
 }
 
 // ListVolumes - Not implemented yet
@@ -339,81 +166,29 @@ func (c *ControllerService) ListSnapshots(context.Context, *csi.ListSnapshotsReq
 	return nil, status.Error(codes.Unimplemented, "")
 }
 
-// ControllerExpandVolume - Not implemented yet
+// ControllerExpandVolume grows the disk
 func (c *ControllerService) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
-	volumeID := ovirtclient.DiskID(req.GetVolumeId())
-	if len(volumeID) == 0 {
+	if len(req.GetVolumeId()) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID not provided")
 	}
-	capRange := req.GetCapacityRange()
-	if capRange == nil {
+	if req.GetCapacityRange() == nil {
 		return nil, status.Error(codes.InvalidArgument, "Capacity range not provided")
 	}
-	newSize := capRange.GetRequiredBytes()
-
-	klog.Infof("Expanding volume %v to %v bytes.", volumeID, newSize)
-	disk, err := c.ovirtClient.GetDisk(volumeID, ovirtclient.ContextStrategy(ctx))
+	newSize := req.GetCapacityRange().GetRequiredBytes()
+	volume, err := c.backend.ExpandVolume(ctx, req.GetVolumeId(), newSize)
 	if err != nil {
-		if isNotFound(err) {
-			msg := fmt.Errorf("disk %s wasn't found", volumeID)
-			klog.Error(msg)
-			return nil, status.Error(codes.NotFound, msg.Error())
-		}
-		msg := fmt.Errorf("error while finding disk %s, error: %w", volumeID, err)
-		klog.Error(msg)
-		return nil, status.Error(codes.Internal, msg.Error())
-	}
-	// According to the CSI spec, if the volume is already larger than or equal to the target capacity of
-	// the expansion request, the plugin SHOULD reply 0 OK.
-	diskSize := int64(disk.TotalSize())
-	if diskSize >= newSize {
-		klog.Infof("Volume %s of size %d is larger than requested size %d, no need to extend",
-			volumeID, diskSize, newSize)
-		return &csi.ControllerExpandVolumeResponse{
-			CapacityBytes:         diskSize,
-			NodeExpansionRequired: false}, nil
-	}
-
-	params := ovirtclient.UpdateDiskParams()
-	params, err = params.WithProvisionedSize(uint64(newSize))
-	if err != nil {
+		klog.Error(err.Error())
 		return nil, err
 	}
-	disk, err = c.ovirtClient.UpdateDisk(volumeID, params, ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		return nil, status.Errorf(codes.ResourceExhausted, "failed to expand volume %s: %v", volumeID, err)
-	}
-	klog.Infof("Expanded Disk %v to %v bytes", volumeID, newSize)
-	nodeExpansionRequired, err := c.isNodeExpansionRequired(ctx, req.GetVolumeCapability(), volumeID)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "failed checking if node expansion is required for volume %s (%v)", volumeID, err)
-	}
+	// The filesystem has to be expanded on the node, also when the volume isn't attached
+	// now: the node does it the next time the volume is staged. An equal size may mean that
+	// this request is a retry, and that the filesystem was not expanded yet. If this is a
+	// raw block device, no expansion is necessary on the node.
+	isBlock := req.GetVolumeCapability().GetBlock() != nil
 	return &csi.ControllerExpandVolumeResponse{
-		CapacityBytes:         newSize,
-		NodeExpansionRequired: nodeExpansionRequired}, nil
-}
-
-func (c *ControllerService) isNodeExpansionRequired(
-	ctx context.Context,
-	vc *csi.VolumeCapability,
-	volumeID ovirtclient.DiskID,
-) (bool, error) {
-	// If this is a raw block device, no expansion should be necessary on the node
-	if vc != nil && vc.GetBlock() != nil {
-		return false, nil
-	}
-	// If disk is not attached to any VM then no need to expand
-	diskAttachment, err := findDiskAttachmentByDiskInCluster(ctx, c.ovirtClient, volumeID)
-	if err != nil {
-		return false, fmt.Errorf(
-			"error while searching disk attachment for volume %s, error %w",
-			volumeID, err,
-		)
-	}
-	if diskAttachment == nil {
-		return false, nil
-	}
-	return true, nil
+		CapacityBytes:         volume.SizeBytes,
+		NodeExpansionRequired: !isBlock && volume.SizeBytes <= newSize,
+	}, nil
 }
 
 // ControllerGetCapabilities - Not implemented yet
@@ -432,31 +207,4 @@ func (c *ControllerService) ControllerGetCapabilities(context.Context, *csi.Cont
 		)
 	}
 	return &csi.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
-}
-
-func getStorageDomainName(req *csi.CreateVolumeRequest) (string, error) {
-	storageDomainName := req.Parameters[ParameterStorageDomainName]
-	diskProfileName := req.Parameters[ParameterDiskProfileName]
-	policy := req.Parameters[ParameterStorageDomainSelectionPolicy]
-	if len(storageDomainName) > 0 && len(diskProfileName) > 0 {
-		return "", fmt.Errorf("error: you cannot specify both storageDomainName and diskProfileName")
-	}
-
-	if len(storageDomainName) > 0 {
-		klog.Infof("using storageDomainName %s", storageDomainName)
-		return storageDomainName, nil
-	}
-
-	if len(diskProfileName) == 0 {
-		return "", fmt.Errorf("error: you must specify either storageDomainName or diskProfileName")
-	}
-
-	klog.Infof("finding a storageDomain for disk profile %s", diskProfileName)
-
-	ovirtConfig, err := config.GetOvirtConfig()
-	if err != nil {
-		return "", fmt.Errorf("error getting ovirt config: %v", err)
-	}
-	sdName, err := diskprofile.SelectStorageDomainFromDiskProfile(ovirtConfig, diskProfileName, policy)
-	return sdName, err
 }

@@ -5,6 +5,8 @@ package diskprofile
 
 import (
 	"fmt"
+	"sync"
+
 	"github.com/ovirt/csi-driver/pkg/config"
 	"github.com/ovirt/csi-driver/pkg/ovirt/ovclient"
 	"github.com/ovirt/csi-driver/pkg/ovirt/rest/disk_profile"
@@ -12,34 +14,69 @@ import (
 	log "k8s.io/klog"
 )
 
-// SelectStorageDomainFromDiskProfile selects a storage domain from the list of storage domains
-// associated with the specified disk profile name.
-func SelectStorageDomainFromDiskProfile(config *config.Config, profileName string, policy string) (string, error) {
-	domains, err := getStorageDomainsFromDiskProfile(config, profileName)
-	if err != nil {
-		return "", err
+// Selector selects storage domains for new disks and remembers the space promised
+// to disks that are still being created. The engine doesn't account for such disks
+// in the free space it reports, so without this a burst of requests would put all
+// its disks into the same storage domain.
+type Selector struct {
+	lock sync.Mutex
+	// reserved is the space promised to the disks being created, by storage domain ID.
+	reserved map[string]int64
+	// listDomains returns the storage domains associated with a disk profile.
+	listDomains func(config *config.Config, diskProfileName string) ([]*storagedomain.StorageDomain, error)
+}
+
+// NewSelector creates a Selector without reservations.
+func NewSelector() *Selector {
+	return &Selector{
+		reserved:    map[string]int64{},
+		listDomains: getStorageDomainsFromDiskProfile,
 	}
-	if domains == nil {
-		return "", fmt.Errorf("No storage domains found for disk profile %s", profileName)
+}
+
+// Reserve selects a storage domain from the list of storage domains associated with
+// the specified disk profile name and reserves size bytes in it. The caller must call
+// release when the disk is allocated or when its creation failed.
+func (s *Selector) Reserve(config *config.Config, profileName string, policy string, size int64) (name string, release func(), err error) {
+	// The storage domains are listed under the lock on purpose. Otherwise another
+	// disk could be allocated and its reservation released after they were listed,
+	// and this selection would miss it altogether.
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	domains, err := s.listDomains(config, profileName)
+	if err != nil {
+		return "", nil, err
 	}
 
 	// filter out the domains that cannot be used
 	domains, err = getUseableDomains(domains)
-	if domains == nil {
-		return "", fmt.Errorf("No storage domains found with the acceptable external status")
+	if err != nil {
+		return "", nil, err
+	}
+	if len(domains) == 0 {
+		return "", nil, fmt.Errorf("No usable storage domains found for disk profile %s", profileName)
 	}
 
 	// pick the best domain given the policy
-	domain, err := selectDomainUsingPolicy(domains, policy)
+	domain, err := selectDomainUsingPolicy(domains, policy, s.reserved)
 	if err != nil {
-		return "", fmt.Errorf("Error selecting domain using policy %s: %s", policy, err.Error())
-	}
-	if domain == nil {
-		return "", fmt.Errorf("No storage domain selected for disk profile %s", profileName)
+		return "", nil, fmt.Errorf("Error selecting domain using policy %s: %s", policy, err.Error())
 	}
 
 	log.Infof("Selected storage domain %s for disk profile %s", domain.Name, profileName)
-	return domain.Name, nil
+	s.reserved[domain.Id] += size
+	var once sync.Once
+	return domain.Name, func() { once.Do(func() { s.release(domain.Id, size) }) }, nil
+}
+
+func (s *Selector) release(domainID string, size int64) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.reserved[domainID] -= size
+	if s.reserved[domainID] <= 0 {
+		delete(s.reserved, domainID)
+	}
 }
 
 // Get all the storage domains associated with the disk profile name

@@ -12,7 +12,12 @@ all: build
 # Run tests
 .PHONY: test
 test:
-	go test ./pkg/... ./cmd/... -coverprofile cover.out
+	go test ./pkg/... ./cmd/... ./internal/... -coverprofile cover.out
+
+# Run csi-sanity against the driver with a mock oVirt engine
+.PHONY: test-sanity
+test-sanity:
+	cd test/sanity && go test ./...
 
 # Build the binary
 .PHONY: build
@@ -28,6 +33,7 @@ vet:
 	hack/verify-govet.sh
 
 .PHONY: image
+image:
 	podman build . -f Dockerfile -t ${IMG}
 
 .PHONY: vendor

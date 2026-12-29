@@ -5,6 +5,7 @@ package diskprofile
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"strconv"
 	"time"
@@ -17,21 +18,23 @@ const PolicyLeastUsed = "leastUsed"
 
 // Select the best domain using the policy
 // The current policy picks the storage domain that is least used (most space).
-func selectDomainUsingPolicy(domains []*storagedomain.StorageDomain, policy string) (*storagedomain.StorageDomain, error) {
+// reserved is the space, by storage domain ID, that is not available anymore even
+// though the engine still reports it as such.
+func selectDomainUsingPolicy(domains []*storagedomain.StorageDomain, policy string, reserved map[string]int64) (*storagedomain.StorageDomain, error) {
 	switch policy {
 	case PolicyLeastUsed:
-		return selectLeastUsed(domains)
+		return selectLeastUsed(domains, reserved)
 	default:
-		return selectLeastUsed(domains)
+		return selectLeastUsed(domains, reserved)
 	}
 }
 
-func selectLeastUsed(domains []*storagedomain.StorageDomain) (*storagedomain.StorageDomain, error) {
+func selectLeastUsed(domains []*storagedomain.StorageDomain, reserved map[string]int64) (*storagedomain.StorageDomain, error) {
 	if len(domains) == 0 {
 		return nil, fmt.Errorf("no storage domains provided")
 	}
 
-	maxsize := int64(-1)
+	maxsize := int64(math.MinInt64)
 	var sameChoices []*storagedomain.StorageDomain
 
 	for _, d := range domains {
@@ -39,7 +42,8 @@ func selectLeastUsed(domains []*storagedomain.StorageDomain) (*storagedomain.Sto
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse disk size '%v' for domain '%v': %w", d.Available, d, err)
 		}
-		klog.Infof("The available size of storage domain '%s' is '%s', used: '%s'", d.Name, d.Available, d.Used)
+		klog.Infof("The available size of storage domain '%s' is '%s', used: '%s', reserved: '%d'", d.Name, d.Available, d.Used, reserved[d.Id])
+		size -= reserved[d.Id]
 		if size > maxsize {
 			maxsize = size
 			sameChoices = []*storagedomain.StorageDomain{d}
