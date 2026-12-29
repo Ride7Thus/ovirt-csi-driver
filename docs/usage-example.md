@@ -236,7 +236,8 @@ the catalog.
 The driver binary serves one of the two CSI services, depending on its arguments:
 
 * Without `--node-name` it serves the controller service, which creates, attaches and expands
-  disks. It needs the oVirt configuration (`OVIRT_CONFIG` or `~/.ovirt/ovirt-config.yaml`).
+  disks. It needs the oVirt configuration (`OVIRT_CONFIG` or `~/.ovirt/ovirt-config.yaml`), unless
+  [ovirt-k8s-service](#clusters-of-ovirt-k8s-service) makes the disks.
 * With `--node-name` it serves the node service, which formats and mounts disks. It never connects
   to the oVirt engine and ignores the oVirt configuration, so the oVirt Secret and the
   `--prepare-ovirt-config` init container can be removed from the node DaemonSet. Its readiness
@@ -256,6 +257,51 @@ and the nodes can therefore be upgraded in any order, without detaching volumes.
 `--max-volumes-per-node` (128 by default) limits the number of volumes that the scheduler places on a
 node. Set it to 0 for no limit.
 
+# Clusters of ovirt-k8s-service
+
+In a cluster made by ovirt-k8s-service (oVKS) the controller doesn't connect to the engine. It asks oVKS
+for the disks, so the cluster has no oVirt credentials. The node service is the same in both modes.
+
+| Argument of the controller | |
+|---|---|
+| `--ovks-url` | `https://<host>/ovirt-k8s-service-api/csi/v1/clusters/<cluster id>`; turns this mode on |
+| `--ovks-token-file` | required: a projected token of the service account `kube-system/ovks-csi-controller` with the audience `ovks-csi`. It is read again for every request |
+| `--ovks-ca-file` | the CA certificates of oVKS, those of the system by default. They are read when the driver starts |
+
+```yaml
+# A part of the controller Pod
+serviceAccountName: ovks-csi-controller
+containers:
+  - name: csi-driver
+    args:
+      - --endpoint=unix:/csi/csi.sock
+      - --ovks-url=https://engine.example.com/ovirt-k8s-service-api/csi/v1/clusters/<cluster id>
+      - --ovks-ca-file=/etc/ovks/ca.pem
+      - --ovks-token-file=/var/run/secrets/ovks/token
+    volumeMounts:
+      - {name: socket, mountPath: /csi}
+      - {name: ovks-ca, mountPath: /etc/ovks, readOnly: true}
+      - {name: ovks-token, mountPath: /var/run/secrets/ovks, readOnly: true}
+volumes:
+  - name: socket
+    emptyDir: {}
+  - name: ovks-ca
+    configMap: {name: ovks-csi-ca}
+  - name: ovks-token
+    projected:
+      sources:
+        - serviceAccountToken: {audience: ovks-csi, expirationSeconds: 3600, path: token}
+```
+
+The parameters of the StorageClass are the same, but oVKS checks them: it only allows the storage domains
+its administrator has chosen. Without `storageDomainName` and `diskProfileName` it takes the one with the most
+free space.
+
+oVKS works on the disks in the background, and the driver asks it until they are done. If the timeout of a
+sidecar is shorter than that, the sidecar gets `Aborted` and repeats the request. A `--timeout` of the
+sidecars of 60 seconds avoids most of these repetitions. While oVKS doesn't answer, `Probe` reports that the
+driver isn't ready. The `--token-renewal-*` arguments have no effect in this mode.
+
 # Mount options
 
 `mountOptions` of the StorageClass are applied when the volume is mounted on the node. Earlier versions
@@ -274,7 +320,7 @@ across the domains of the profile.
 
 ```shell
 make test         # unit tests
-make test-sanity  # csi-sanity with a mock oVirt engine, a separate Go module in test/sanity
+make test-sanity  # csi-sanity with a mock oVirt engine and with a fake oVKS, a separate Go module in test/sanity
 ```
 
 # Token renewal

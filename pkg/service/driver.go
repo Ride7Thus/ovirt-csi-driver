@@ -48,6 +48,20 @@ func NewOvirtCSIDriver(ovirtClient ovirtclient.Client, nodeId ovirtclient.VMID) 
 	return d
 }
 
+// NewOVKSDriver creates a driver instance that serves the controller service and leaves the
+// disks to ovirt-k8s-service. It has no account of the oVirt engine.
+func NewOVKSDriver(options OVKSOptions) (*OvirtCSIDriver, error) {
+	backend, err := newOVKSBackend(options)
+	if err != nil {
+		return nil, err
+	}
+	klog.Infof("Creating driver for controller, the disks are made by oVKS at %s", options.URL)
+	return &OvirtCSIDriver{
+		IdentityService:   &IdentityService{prober: backend},
+		ControllerService: &ControllerService{backend: backend},
+	}, nil
+}
+
 // Run will initiate the grpc services Identity, Controller, and Node.
 func (driver *OvirtCSIDriver) Run(endpoint string) {
 	// run the gRPC server

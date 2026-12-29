@@ -180,15 +180,22 @@ func (c *ControllerService) ControllerExpandVolume(ctx context.Context, req *csi
 		klog.Error(err.Error())
 		return nil, err
 	}
-	// The filesystem has to be expanded on the node, also when the volume isn't attached
-	// now: the node does it the next time the volume is staged. An equal size may mean that
-	// this request is a retry, and that the filesystem was not expanded yet. If this is a
-	// raw block device, no expansion is necessary on the node.
+	// If this is a raw block device, no expansion is necessary on the node.
 	isBlock := req.GetVolumeCapability().GetBlock() != nil
 	return &csi.ControllerExpandVolumeResponse{
 		CapacityBytes:         volume.SizeBytes,
-		NodeExpansionRequired: !isBlock && volume.SizeBytes <= newSize,
+		NodeExpansionRequired: !isBlock && mayBeExpandedTo(volume.SizeBytes, newSize),
 	}, nil
+}
+
+// mayBeExpandedTo tells whether a disk of this size may be the result of a request for newSize, so
+// that the filesystem has to be expanded on the node. This is also asked for a disk that was large
+// enough already: the request may be a retry, and the node may not have done it yet. It does it the
+// next time the volume is staged if the volume isn't attached now.
+func mayBeExpandedTo(size int64, newSize int64) bool {
+	// Disks have whole MiBs, so the size may have been rounded up. The smallest disk was never expanded.
+	const mib = 1024 * 1024
+	return size > minimumDiskSize && size < newSize+mib
 }
 
 // ControllerGetCapabilities - Not implemented yet

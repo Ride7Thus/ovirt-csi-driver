@@ -1,5 +1,6 @@
 // Package sanity runs csi-sanity against the driver. The controller works with a mock
-// oVirt engine. The node has no oVirt client at all, and its mounts are fake.
+// oVirt engine or with a fake ovirt-k8s-service. The node has no oVirt client at all, and
+// its mounts are fake.
 package sanity
 
 import (
@@ -11,6 +12,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/kubernetes-csi/csi-test/v3/pkg/sanity"
+	"github.com/ovirt/csi-driver/internal/fakeovks"
 	"github.com/ovirt/csi-driver/pkg/service"
 	ovirtclientlog "github.com/ovirt/go-ovirt-client-log/v3"
 	ovirtclient "github.com/ovirt/go-ovirt-client/v2"
@@ -39,7 +41,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 	return c.ControllerServer.CreateVolume(ctx, req)
 }
 
-func TestSanity(t *testing.T) {
+func TestSanityWithEngine(t *testing.T) {
 	helper, err := ovirtclient.NewTestHelper("https://localhost/ovirt-engine/api", "admin@internal", "",
 		nil, ovirtclient.TLS().Insecure(), true, ovirtclientlog.NewNOOPLogger())
 	if err != nil {
@@ -54,7 +56,26 @@ func TestSanity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	parameters := map[string]string{service.ParameterStorageDomainName: domain.Name()}
+	driver := service.NewOvirtCSIDriver(client, "")
+	run(t, vm.ID(), driver.IdentityService,
+		&controller{ControllerServer: driver.ControllerService, parameters: parameters}, parameters)
+}
 
+func TestSanityWithOVKS(t *testing.T) {
+	const node = "11111111-1111-4111-8111-111111111111"
+	server := fakeovks.New(t, node)
+	server.Steps = 1
+	driver, err := service.NewOVKSDriver(service.OVKSOptions{
+		URL: server.URL, CAFile: server.CAFile, TokenFile: server.TokenFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, node, driver.IdentityService, driver.ControllerService, nil)
+}
+
+// run tests a controller together with the node service of the VM.
+func run(t *testing.T, vm ovirtclient.VMID, identity csi.IdentityServer, controller csi.ControllerServer, parameters map[string]string) {
 	// Unix socket paths are limited to about 100 characters, t.TempDir() may be longer
 	directory, err := os.MkdirTemp("", "csi")
 	if err != nil {
@@ -64,15 +85,11 @@ func TestSanity(t *testing.T) {
 	controllerSocket := "unix:" + filepath.Join(directory, "controller.sock")
 	nodeSocket := "unix:" + filepath.Join(directory, "node.sock")
 
-	node := service.NewOvirtCSIDriver(nil, vm.ID())
+	node := service.NewOvirtCSIDriver(nil, vm)
 	node.Mounter = mount.NewFakeMounter(nil)
 	node.Devices = devices{}
 	go node.Run(nodeSocket)
-
-	parameters := map[string]string{service.ParameterStorageDomainName: domain.Name()}
-	driver := service.NewOvirtCSIDriver(client, "")
-	service.NewNonBlockingGRPCServer().Start(controllerSocket, driver.IdentityService,
-		&controller{ControllerServer: driver.ControllerService, parameters: parameters}, nil)
+	service.NewNonBlockingGRPCServer().Start(controllerSocket, identity, controller, nil)
 
 	config := sanity.NewTestConfig()
 	config.Address = nodeSocket

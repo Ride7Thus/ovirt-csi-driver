@@ -14,7 +14,7 @@ all: build
 test:
 	go test ./pkg/... ./cmd/... ./internal/... -coverprofile cover.out
 
-# Run csi-sanity against the driver with a mock oVirt engine
+# Run csi-sanity against the driver with a mock oVirt engine and with a fake ovirt-k8s-service
 .PHONY: test-sanity
 test-sanity:
 	cd test/sanity && go test ./...
