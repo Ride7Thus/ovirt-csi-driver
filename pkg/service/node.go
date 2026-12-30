@@ -1,7 +1,9 @@
 package service
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -74,18 +76,17 @@ func (n *NodeService) NodeStageVolume(_ context.Context, req *csi.NodeStageVolum
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
-	mounted, err := n.isMounted(stagingPath)
-	if err != nil {
-		return nil, err
-	}
-	if mounted {
-		klog.Infof("Volume %s is already staged", volumeID)
-		return &csi.NodeStageVolumeResponse{}, nil
-	}
-
 	device, err := n.findDevice(volumeID, req.GetPublishContext())
 	if err != nil {
 		return nil, err
+	}
+	staged, err := n.isStaged(device, stagingPath)
+	if err != nil {
+		return nil, err
+	}
+	if staged {
+		klog.Infof("Volume %s is already staged", volumeID)
+		return &csi.NodeStageVolumeResponse{}, nil
 	}
 
 	// is there a filesystem on this device?
@@ -131,6 +132,60 @@ func (n *NodeService) mountStaging(device string, stagingPath string, capability
 		return status.Errorf(codes.Internal, "failed to mount %s at %s: %v", device, stagingPath, err)
 	}
 	return nil
+}
+
+// isStaged tells whether the device is mounted at the staging path. A disk that was detached while
+// it was mounted leaves a dead mount behind, and gets a new device when it is attached again. Such a
+// mount only returns I/O errors, so it is removed.
+func (n *NodeService) isStaged(device string, stagingPath string) (bool, error) {
+	n.stageLock.Lock()
+	defer n.stageLock.Unlock()
+
+	mounted, err := n.isMounted(stagingPath)
+	if err != nil || !mounted {
+		return false, err
+	}
+	mountedDevice, err := n.mountedDevice(stagingPath)
+	if err != nil {
+		return false, status.Errorf(codes.Internal, "failed to find what is mounted at %s: %v", stagingPath, err)
+	}
+	wanted := resolveDevice(device)
+	if mountedDevice == wanted {
+		return true, nil
+	}
+	klog.Warningf("%s is mounted at staging path %s instead of %s, unmounting it", mountedDevice, stagingPath, wanted)
+	if err := n.Mounter.Unmount(stagingPath); err != nil {
+		return false, status.Errorf(codes.Internal, "failed to unmount %s: %v", stagingPath, err)
+	}
+	return false, nil
+}
+
+// mountedDevice returns the device of the topmost mount at the path.
+func (n *NodeService) mountedDevice(path string) (string, error) {
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	mounts, err := n.Mounter.List()
+	if err != nil {
+		return "", err
+	}
+	for i := len(mounts) - 1; i >= 0; i-- {
+		if mounts[i].Path != path {
+			continue
+		}
+		return resolveDevice(mounts[i].Device), nil
+	}
+	return "", fmt.Errorf("%s is not in the list of mounts", path)
+}
+
+// resolveDevice follows the links to a device. The one of a dead mount doesn't exist any more, so
+// its path is left as it is.
+func resolveDevice(device string) string {
+	if resolved, err := filepath.EvalSymlinks(device); err == nil {
+		return resolved
+	}
+	return device
 }
 
 func (n *NodeService) isMounted(path string) (bool, error) {

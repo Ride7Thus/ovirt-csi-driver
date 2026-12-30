@@ -31,7 +31,13 @@ type DeviceManager interface {
 	ResizeFilesystem(mountPath string, fsType string) error
 }
 
-const deviceDirectory = "/dev/disk/by-id"
+const (
+	deviceDirectory = "/dev/disk/by-id"
+	sysDirectory    = "/sys"
+)
+
+// rescanTimeout is how long udev may take to create the links of the disks that a rescan found.
+const rescanTimeout = 5 * time.Second
 
 // serialLength is the length of the disk serial number that udev may cut the disk ID to.
 const serialLength = 20
@@ -39,6 +45,8 @@ const serialLength = 20
 type linuxDeviceManager struct {
 	// directory with the links that udev creates for the serial numbers of the disks
 	directory string
+	// sys is where sysfs is mounted, empty for no rescans
+	sys string
 }
 
 var _ DeviceManager = &linuxDeviceManager{}
@@ -53,7 +61,75 @@ func devicePrefixByInterface(diskInterface string) (string, error) {
 	return "", fmt.Errorf("disk interface %q is unsupported", diskInterface)
 }
 
+// FindDevice rescans the SCSI bus if there is no such device: the guest may lose the event that tells
+// about a new disk, and would never see the disk otherwise.
 func (d *linuxDeviceManager) FindDevice(diskID string, diskInterface string) (string, error) {
+	device, err := d.lookUpDevice(diskID, diskInterface)
+	if status.Code(err) != codes.NotFound || !d.rescanHosts() {
+		return device, err
+	}
+	for end := time.Now().Add(rescanTimeout); ; time.Sleep(100 * time.Millisecond) {
+		device, err = d.lookUpDevice(diskID, diskInterface)
+		if status.Code(err) != codes.NotFound || time.Now().After(end) {
+			return device, err
+		}
+	}
+}
+
+// rescanHosts looks for new disks on the virtio-scsi controllers, and tells whether there are any.
+// Other SCSI hosts, such as those of iSCSI sessions, have none of the disks of the driver. oVirt puts
+// all disks of a controller on channel 0, target 0. Scanning all targets takes more than ten seconds.
+func (d *linuxDeviceManager) rescanHosts() bool {
+	if d.sys == "" {
+		return false
+	}
+	names, _ := filepath.Glob(filepath.Join(d.sys, "class/scsi_host/host*/proc_name"))
+	rescanned := false
+	for _, name := range names {
+		driver, err := os.ReadFile(name)
+		if err != nil || strings.TrimSpace(string(driver)) != "virtio_scsi" {
+			continue
+		}
+		host := filepath.Dir(name)
+		klog.Infof("Rescanning SCSI host %s", host)
+		if err := writeAttribute(filepath.Join(host, "scan"), "0 0 -"); err != nil {
+			klog.Warningf("Failed to rescan SCSI host %s: %v", host, err)
+			continue
+		}
+		rescanned = true
+	}
+	return rescanned
+}
+
+// rescanDevice makes the kernel read the size of the disk again. The event that tells about a new
+// size may be lost like the one about a new disk.
+func (d *linuxDeviceManager) rescanDevice(device string) error {
+	if d.sys == "" {
+		return nil
+	}
+	path, err := filepath.EvalSymlinks(device)
+	if err != nil {
+		return err
+	}
+	err = writeAttribute(filepath.Join(d.sys, "class/block", filepath.Base(path), "device/rescan"), "1")
+	if os.IsNotExist(err) {
+		// Only SCSI disks can be rescanned
+		return nil
+	}
+	return err
+}
+
+// writeAttribute writes to a file of sysfs, where files can't be created.
+func writeAttribute(path string, value string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(value)
+	return errors.Join(err, file.Close())
+}
+
+func (d *linuxDeviceManager) lookUpDevice(diskID string, diskInterface string) (string, error) {
 	if diskID == "" || strings.ContainsRune(diskID, filepath.Separator) {
 		return "", status.Errorf(codes.InvalidArgument, "invalid disk ID %q", diskID)
 	}
@@ -107,6 +183,9 @@ func (d *linuxDeviceManager) ResizeFilesystem(mountPath string, fsType string) e
 	device, err := getDeviceByMountPoint(mountPath)
 	if err != nil {
 		return err
+	}
+	if err := d.rescanDevice(device); err != nil {
+		return status.Errorf(codes.Internal, "failed to read the size of %s again: %v", device, err)
 	}
 	if fsType == "" {
 		if fsType, err = getDeviceInfo(device); err != nil {

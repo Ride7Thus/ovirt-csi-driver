@@ -30,7 +30,7 @@ func NewOvirtCSIDriver(ovirtClient ovirtclient.Client, nodeId ovirtclient.VMID) 
 				nodeId:            nodeId,
 				MaxVolumesPerNode: DefaultMaxVolumesPerNode,
 				Mounter:           mount.New(""),
-				Devices:           &linuxDeviceManager{directory: deviceDirectory},
+				Devices:           &linuxDeviceManager{directory: deviceDirectory, sys: sysDirectory},
 			},
 		}
 	}

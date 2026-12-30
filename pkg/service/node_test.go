@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -141,6 +142,81 @@ func TestFindDevice(t *testing.T) {
 	}
 }
 
+// scsiHosts makes a sysfs with a virtio-scsi controller and one of another kind, and returns it with
+// the files that start a rescan of them.
+func scsiHosts(t *testing.T) (sys string, scan string, other string) {
+	t.Helper()
+	sys = t.TempDir()
+	scans := map[string]string{}
+	for host, driver := range map[string]string{"host0": "virtio_scsi", "host1": "iscsi_tcp"} {
+		directory := filepath.Join(sys, "class/scsi_host", host)
+		if err := os.MkdirAll(directory, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(directory, "proc_name"), []byte(driver+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		scans[driver] = filepath.Join(directory, "scan")
+		createFile(t, scans[driver])
+	}
+	return sys, scans["virtio_scsi"], scans["iscsi_tcp"]
+}
+
+func written(path string) string {
+	content, _ := os.ReadFile(path)
+	return string(content)
+}
+
+// The guest may miss the event of a new disk. The disk appears after a rescan.
+func TestFindDeviceRescans(t *testing.T) {
+	sys, scan, other := scsiHosts(t)
+	devices := &linuxDeviceManager{directory: t.TempDir(), sys: sys}
+	want := filepath.Join(devices.directory, "scsi-0QEMU_QEMU_HARDDISK_"+testDiskID)
+	go func() {
+		for written(scan) == "" {
+			time.Sleep(time.Millisecond)
+		}
+		_ = os.WriteFile(want, nil, 0600)
+	}()
+	got, err := devices.FindDevice(testDiskID, "virtio_scsi")
+	if err != nil || got != want {
+		t.Fatalf("got %q, %v, want %q", got, err, want)
+	}
+	if written(scan) != "0 0 -" || written(other) != "" {
+		t.Fatalf("unexpected rescans: %q, %q", written(scan), written(other))
+	}
+
+	// A disk that is there needs none
+	if err := os.Truncate(scan, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := devices.FindDevice(testDiskID, "virtio_scsi"); err != nil || written(scan) != "" {
+		t.Fatalf("rescanned for a known disk: %v", err)
+	}
+}
+
+func TestRescanDevice(t *testing.T) {
+	sys := t.TempDir()
+	devices := &linuxDeviceManager{directory: t.TempDir(), sys: sys}
+	for _, name := range []string{"sda", "vda"} {
+		createFile(t, filepath.Join(devices.directory, name))
+		if err := os.MkdirAll(filepath.Join(sys, "class/block", name, "device"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rescan := filepath.Join(sys, "class/block/sda/device/rescan")
+	createFile(t, rescan)
+	// a virtio disk has no such file
+	for _, name := range []string{"sda", "vda"} {
+		if err := devices.rescanDevice(filepath.Join(devices.directory, name)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if written(rescan) != "1" {
+		t.Fatalf("got %q", written(rescan))
+	}
+}
+
 func TestNodeMountsVolume(t *testing.T) {
 	node := newNode(t)
 	ctx := context.Background()
@@ -187,6 +263,42 @@ func TestNodeMountsVolume(t *testing.T) {
 	}
 	if len(node.mounter.MountPoints) != 0 {
 		t.Fatalf("mounts are left: %+v", node.mounter.MountPoints)
+	}
+}
+
+// A disk that was detached while it was mounted comes back as another device.
+func TestNodeStageReplacesDeadMount(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unmountErr error
+	}{
+		{name: "unmounted"},
+		{name: "cannot be unmounted", unmountErr: errors.New("busy")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newNode(t)
+			node.devices.filesystem = "xfs"
+			if err := os.Mkdir(node.staging, 0750); err != nil {
+				t.Fatal(err)
+			}
+			dead := node.device + "-removed"
+			if err := node.mounter.Mount(dead, node.staging, "xfs", nil); err != nil {
+				t.Fatal(err)
+			}
+			node.mounter.UnmountFunc = func(string) error { return tc.unmountErr }
+
+			_, err := node.NodeStageVolume(context.Background(), node.stageRequest())
+			want := node.device
+			if tc.unmountErr != nil {
+				want = dead
+			}
+			if status.Code(err) != codes.OK && tc.unmountErr == nil || err == nil && tc.unmountErr != nil {
+				t.Fatalf("got error %v", err)
+			}
+			if len(node.mounter.MountPoints) != 1 || node.mountAt(node.staging).Device != want {
+				t.Fatalf("got mounts %+v, want %s", node.mounter.MountPoints, want)
+			}
+		})
 	}
 }
 
