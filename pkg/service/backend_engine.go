@@ -188,6 +188,10 @@ func (b *engineBackend) DeleteVolume(ctx context.Context, volumeID string) error
 
 	err = b.ovirtClient.RemoveDisk(diskID, ovirtclient.ContextStrategy(ctx))
 	if err != nil {
+		if isNotFound(err) {
+			klog.Infof("Disk %s was removed by an earlier request", volumeID)
+			return b.confirmNotFound(ctx)
+		}
 		return fmt.Errorf("failed removing disk %s by id, error: %w", volumeID, err)
 	}
 	klog.Infof("Finished removing disk %s", volumeID)

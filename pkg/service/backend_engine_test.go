@@ -28,6 +28,7 @@ type overrideClient struct {
 	removeDiskAttachment func() error
 	test                 func() error
 	getDisk              func(ovirtclient.DiskID) (ovirtclient.Disk, error)
+	removeDisk           func() error
 	storageDomains       []ovirtclient.StorageDomain
 }
 
@@ -76,6 +77,13 @@ func (c *overrideClient) GetDisk(id ovirtclient.DiskID, retries ...ovirtclient.R
 		return c.getDisk(id)
 	}
 	return c.Client.GetDisk(id, retries...)
+}
+
+func (c *overrideClient) RemoveDisk(id ovirtclient.DiskID, retries ...ovirtclient.RetryStrategy) error {
+	if c.removeDisk != nil {
+		return c.removeDisk()
+	}
+	return c.Client.RemoveDisk(id, retries...)
 }
 
 // notFoundError returns the error that the client reports for a missing object.
@@ -439,6 +447,40 @@ func TestDeleteVolumeWhenEngineIsNotFound(t *testing.T) {
 	_, err := service.NewOvirtCSIDriver(client, "").DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: "disk"})
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("got %v, want %s", err, codes.Unavailable)
+	}
+}
+
+// The engine removes a disk after it answers. A repeated request still finds the disk, and the disk
+// may be gone when it is asked to remove it.
+func TestDeleteVolumeRemovedMeanwhile(t *testing.T) {
+	helper := getMockHelper(t)
+	notFound := notFoundError(t, helper.GetClient())
+	created, err := createTestVolume(helper, service.NewOvirtCSIDriver(helper.GetClient(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		client   *overrideClient
+		wantCode codes.Code
+	}{
+		{name: "removed", client: &overrideClient{removeDisk: func() error { return notFound }}},
+		{name: "everything is not found", wantCode: codes.Unavailable, client: &overrideClient{
+			removeDisk: func() error { return notFound },
+			test:       func() error { return notFound },
+		}},
+		{name: "other error", wantCode: codes.Unknown, client: &overrideClient{
+			removeDisk: func() error { return errors.New("internal server error") },
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.client.Client = helper.GetClient()
+			_, err := service.NewOvirtCSIDriver(tc.client, "").DeleteVolume(context.Background(),
+				&csi.DeleteVolumeRequest{VolumeId: created.GetVolume().GetVolumeId()})
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("got %v, want code %s", err, tc.wantCode)
+			}
+		})
 	}
 }
 
