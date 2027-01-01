@@ -57,19 +57,36 @@ func TestProbeConnectionFailure(t *testing.T) {
 }
 
 func TestProbeInitializationFailure(t *testing.T) {
-	for _, nodeID := range []ovirtclient.VMID{"", "node-id"} {
-		driver := service.NewOvirtCSIDriver(nil, nodeID)
+	driver := service.NewOvirtCSIDriver(nil, "")
 
-		response, err := driver.Probe(context.Background(), &csi.ProbeRequest{})
-		if response != nil {
-			t.Fatalf("Probe returned an unexpected response: %#v", response)
-		}
-		if status.Code(err) != codes.FailedPrecondition {
-			t.Fatalf("Probe error code was %s, want %s", status.Code(err), codes.FailedPrecondition)
-		}
-		if driver.ControllerService != nil || driver.NodeService != nil {
-			t.Fatal("driver exposed a controller or node service without an oVirt client")
-		}
+	response, err := driver.Probe(context.Background(), &csi.ProbeRequest{})
+	if response != nil {
+		t.Fatalf("Probe returned an unexpected response: %#v", response)
+	}
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Probe error code was %s, want %s", status.Code(err), codes.FailedPrecondition)
+	}
+	if driver.ControllerService != nil || driver.NodeService != nil {
+		t.Fatal("driver exposed a controller or node service without an oVirt client")
+	}
+}
+
+func TestProbeNodeDoesNotNeedEngine(t *testing.T) {
+	failing := &probeClient{err: errors.New("backend unavailable")}
+	for name, client := range map[string]ovirtclient.Client{"no client": nil, "engine down": failing} {
+		t.Run(name, func(t *testing.T) {
+			driver := service.NewOvirtCSIDriver(client, "node-id")
+			response, err := driver.Probe(context.Background(), &csi.ProbeRequest{})
+			if err != nil || response.GetReady() == nil || !response.GetReady().Value {
+				t.Fatalf("node is not ready: response=%v error=%v", response, err)
+			}
+			if driver.NodeService == nil || driver.ControllerService != nil {
+				t.Fatal("a driver with a node ID must serve the node service only")
+			}
+		})
+	}
+	if failing.calls != 0 {
+		t.Fatalf("the node called the engine %d times", failing.calls)
 	}
 }
 

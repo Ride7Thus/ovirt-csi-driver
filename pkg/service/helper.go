@@ -35,44 +35,6 @@ func diskAttachmentByVmAndDisk(
 	return nil, nil
 }
 
-func findDiskAttachmentByDiskInVMs(
-	ctx context.Context,
-	ovirtClient ovirtclient.Client,
-	diskId ovirtclient.DiskID,
-	vms []ovirtclient.VM,
-) (ovirtclient.DiskAttachment, error) {
-	for _, vm := range vms {
-		diskAttachment, err := diskAttachmentByVmAndDisk(ctx, ovirtClient, vm.ID(), diskId)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"error while searching disk attachment for disk %s in VM %s, error: %w",
-				diskId,
-				vm.ID(),
-				err,
-			)
-		}
-		if diskAttachment != nil {
-			return diskAttachment, nil
-		}
-	}
-	return nil, nil
-}
-
-func findDiskAttachmentByDiskInCluster(
-	ctx context.Context,
-	ovirtClient ovirtclient.Client,
-	diskId ovirtclient.DiskID,
-) (ovirtclient.DiskAttachment, error) {
-	vms, err := ovirtClient.ListVMs(ovirtclient.ContextStrategy(ctx))
-	if err != nil {
-		return nil, fmt.Errorf("error while listing VMs %w", err)
-	}
-	if len(vms) == 0 {
-		return nil, errors.New("Didn't found any vms in engine")
-	}
-	return findDiskAttachmentByDiskInVMs(ctx, ovirtClient, diskId, vms)
-}
-
 func getStorageDomainByName(
 	ctx context.Context,
 	ovirtClient ovirtclient.Client,

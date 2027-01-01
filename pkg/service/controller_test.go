@@ -370,6 +370,13 @@ func createTestVolume(helper ovirtclient.TestHelper, controller *service.OvirtCS
 			"storageDomainName": testStorageDomain.Name(),
 			"thinProvisioning":  "true",
 		},
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{
+				AccessMode: &csi.VolumeCapability_AccessMode{
+					Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+				},
+			},
+		},
 	})
 	if err != nil {
 		return nil, err

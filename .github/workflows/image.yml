@@ -1,0 +1,104 @@
+# Tests the driver and publishes its image to ghcr.io/<owner>/ovirt-csi-driver
+# (linux/amd64 and linux/arm64):
+#   tag v<version>  -> :<version>, :latest
+#   push to master  -> :master, :sha-<commit>
+#   pull request    -> tested and built, not pushed
+name: image
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [verify, test, test-sanity]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+      - run: make ${{ matrix.target }}
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Image name, tags and version
+        id: meta
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ovirt-csi-driver
+          commit=$(git rev-parse --short=7 HEAD)
+          push=true
+          version=
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::tag $GITHUB_REF_NAME is not v<major>.<minor>.<patch>"
+              exit 1
+            fi
+            tags="$image:$version,$image:latest"
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            tags="$image:pr"
+            push=false
+          else
+            tags="$image:master,$image:sha-$commit"
+          fi
+          {
+            echo "tags=$tags"
+            echo "push=$push"
+            echo "version=$version"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+      # the packages of the arm64 image are installed under emulation
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the amd64 image for the check
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ovirt-csi-driver:check
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          provenance: false
+          cache-from: type=gha
+      - run: make test-image ENGINE=docker IMG=ovirt-csi-driver:check
+      - uses: docker/login-action@v4
+        if: steps.meta.outputs.push == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version || steps.meta.outputs.commit }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          # a plain manifest list without attestation entries (unknown/unknown)
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

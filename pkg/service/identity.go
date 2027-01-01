@@ -19,6 +19,15 @@ type IdentityService struct {
 	ovirtClient ovirtclient.Client
 	// TokenRenewalPolicy is configured before the driver starts serving probes.
 	TokenRenewalPolicy ovirtclient.ReconnectPolicy
+	// withoutEngine is set for the node service, which doesn't need the engine to work.
+	withoutEngine bool
+	// prober is set when the driver reaches the disks through a service other than the engine.
+	prober prober
+}
+
+// prober checks the connection to the service. codes.Unavailable means that it may be back soon.
+type prober interface {
+	Probe(ctx context.Context) error
 }
 
 // GetPluginInfo returns the vendor name and version - set in build time
@@ -51,8 +60,14 @@ func (i *IdentityService) GetPluginCapabilities(context.Context, *csi.GetPluginC
 	}, nil
 }
 
-// Probe checks the state of the connection to ovirt-engine
-func (i *IdentityService) Probe(_ context.Context, _ *csi.ProbeRequest) (*csi.ProbeResponse, error) {
+// Probe checks the state of the connection to ovirt-engine, or to the service used instead
+func (i *IdentityService) Probe(ctx context.Context, _ *csi.ProbeRequest) (*csi.ProbeResponse, error) {
+	if i.withoutEngine {
+		return &csi.ProbeResponse{Ready: &wrappers.BoolValue{Value: true}}, nil
+	}
+	if i.prober != nil {
+		return i.probeService(ctx)
+	}
 	if i.ovirtClient == nil {
 		return nil, status.Error(codes.FailedPrecondition, "Could not initialize connection to ovirt-engine")
 	}
@@ -75,4 +90,21 @@ func (i *IdentityService) Probe(_ context.Context, _ *csi.ProbeRequest) (*csi.Pr
 		return nil, status.Error(codes.FailedPrecondition, "Could not get connection to ovirt-engine")
 	}
 	return &csi.ProbeResponse{Ready: &wrappers.BoolValue{Value: true}}, nil
+}
+
+// probeService reports "not ready" while the service doesn't answer: the sidecars wait then.
+// They exit on an error, which is for what doesn't go away by itself, like a refused token.
+func (i *IdentityService) probeService(ctx context.Context) (*csi.ProbeResponse, error) {
+	err := i.prober.Probe(ctx)
+	switch status.Code(err) {
+	case codes.OK:
+		return &csi.ProbeResponse{Ready: &wrappers.BoolValue{Value: true}}, nil
+	case codes.Unavailable:
+		klog.Warningf("The driver is not ready: %v", err)
+		return &csi.ProbeResponse{Ready: &wrappers.BoolValue{Value: false}}, nil
+	case codes.Canceled, codes.DeadlineExceeded:
+		return nil, err
+	}
+	klog.Errorf("The driver is not ready: %v", err)
+	return nil, status.Error(codes.FailedPrecondition, status.Convert(err).Message())
 }

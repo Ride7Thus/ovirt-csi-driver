@@ -6,6 +6,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -31,6 +32,9 @@ type PrepareOvirtConfigOptions struct {
 // singleton config
 var ovconfig *Config
 
+// ovconfigLock protects ovconfig, and also the file while the first call rewrites it
+var ovconfigLock sync.Mutex
+
 // Config holds oVirt api access details.
 type Config struct {
 	URL      string `yaml:"ovirt_url"`
@@ -47,6 +51,9 @@ type Config struct {
 // GetOvirtConfig will return a Config by loading
 // it from disk and ensuring that the password on disk is base64 encoded.
 func GetOvirtConfig() (*Config, error) {
+	ovconfigLock.Lock()
+	defer ovconfigLock.Unlock()
+
 	if ovconfig != nil {
 		return ovconfig, nil
 	}
